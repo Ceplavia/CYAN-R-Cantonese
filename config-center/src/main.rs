@@ -839,6 +839,11 @@ windows_link::link!("input.dll" "system" fn InstallLayoutOrTip(psz: PCWSTR, flag
 /// own context (this process is asInvoker, so it is). Also forces the
 /// language into the user's language list when it's missing, otherwise the
 /// tip has nothing to attach to and never appears in the picker.
+/// Flags stay 0. The user's default input method is whatever they pick in
+/// Windows Settings; do not pass ILOT_DEFPROFILE or ILOT_DEFUSER4.
+/// `EnableLanguageProfileByDefault` is also not that setting: it writes the
+/// HKLM "enabled for all users" flag, which the elevated `RegisterProfile`
+/// already set, and it fails from this asInvoker process.
 fn install_tip_for_user(langid: u16) -> Result<(), String> {
         unsafe {
                 // If the language itself isn't in the user's language list yet,
@@ -861,13 +866,12 @@ fn install_tip_for_user(langid: u16) -> Result<(), String> {
                 drop_stale_hk_tip();
         }
         sweep_tip_entries_except(langid);
-        // WeaselSetup::enable_profile runs after regsvr32, in the user process.
         enable_language_profile(langid)?;
         Ok(())
 }
 
-/// WeaselSetup::enable_profile. Enables the profile for this user and marks
-/// it enabled-by-default. Does not activate the session or rewrite list order.
+/// Enables the profile for this user. The HKLM enabled-by-default flag is
+/// written by the elevated `RegisterProfile`, not here.
 fn enable_language_profile(langid: u16) -> Result<(), String> {
         use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
         use windows::Win32::UI::TextServices::{ITfInputProcessorProfiles, CLSID_TF_InputProcessorProfiles};
@@ -878,9 +882,6 @@ fn enable_language_profile(langid: u16) -> Result<(), String> {
                 profiles
                         .EnableLanguageProfile(&CLSID_RCANTONESE, langid, &GUID_PROFILE, true)
                         .map_err(|e| format!("EnableLanguageProfile: {:?}", e.code()))?;
-                profiles
-                        .EnableLanguageProfileByDefault(&CLSID_RCANTONESE, langid, &GUID_PROFILE, true)
-                        .map_err(|e| format!("EnableLanguageProfileByDefault: {:?}", e.code()))?;
                 if langid == 0x0c04 {
                         let _ = profiles.EnableLanguageProfile(&CLSID_RCANTONESE, 0x0404, &GUID_PROFILE, false);
                 }

@@ -42,16 +42,16 @@ fn ensure_input_tip() {
                 // attached to that language, and a previous login may have
                 // swept it while this process still thought zh-HK was active.
                 let (hk_active, cn_active, tw_active) = active_locale_flags();
-                let fresh_tip = if hk_active {
+                // Flags stay 0. Never ILOT_DEFPROFILE: the default input method
+                // is whatever the user picked in Windows Settings.
+                if hk_active {
                         drop_stale_hk_tip();
-                        ensure_lang_tip(0x0c04, &["zh-hant-hk", "zh-hk"])
+                        ensure_lang_tip(0x0c04, &["zh-hant-hk", "zh-hk"]);
                 } else if cn_active {
-                        ensure_lang_tip(0x0804, &["zh-hans-cn", "zh-cn"])
+                        ensure_lang_tip(0x0804, &["zh-hans-cn", "zh-cn"]);
                 } else if tw_active {
-                        ensure_lang_tip(0x0404, &["zh-hant-tw", "zh-tw"])
-                } else {
-                        false
-                };
+                        ensure_lang_tip(0x0404, &["zh-hant-tw", "zh-tw"]);
+                }
                 // Drop our tips entries under languages that aren't the active
                 // locale — config-center sweeps at switch time, this keeps it
                 // consistent for machines that already accumulated them.
@@ -62,10 +62,8 @@ fn ensure_input_tip() {
                 clean_dead_preloads(HKEY_CURRENT_USER, "Keyboard Layout\\Preload");
                 clean_assembly_item_dups(HKEY_CURRENT_USER, "Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem");
                 clean_dead_assemblies(HKEY_CURRENT_USER, "Software\\Microsoft\\CTF\\Assemblies");
-                // WeaselSetup::enable_profile — enable the installed profile
-                // for this user. ByDefault only when the tip was just added,
-                // which is their install path. A later login must not rewrite
-                // the default the user picked in Settings.
+                // Per-user enable only. EnableLanguageProfileByDefault writes the
+                // HKLM "all users" flag and does not set this user's default.
                 let profile_lang = if hk_active {
                         0x0c04
                 } else if cn_active {
@@ -74,7 +72,7 @@ fn ensure_input_tip() {
                         0x0404
                 };
         if hk_active || cn_active || tw_active {
-                enable_language_profile(profile_lang, fresh_tip);
+                enable_language_profile(profile_lang);
         }
 }
 
@@ -235,11 +233,9 @@ fn active_locale_flags() -> (bool, bool, bool) {
         (lang == 0x0c04, lang == 0x0804, lang == 0x0404)
 }
 
-/// WeaselSetup::enable_profile. Enables the profile for this user.
-/// `by_default` is their EnableLanguageProfileByDefault, used when the tip
-/// is first installed. It is not ActivateProfile and does not touch list order
-/// or InputMethodOverride.
-fn enable_language_profile(langid: u16, by_default: bool) {
+/// Enables the profile for this user. Does not change the default input
+/// method; that stays whatever the user picked in Windows Settings.
+fn enable_language_profile(langid: u16) {
         use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
         use windows::Win32::UI::TextServices::{ITfInputProcessorProfiles, CLSID_TF_InputProcessorProfiles};
         use windows::core::GUID;
@@ -256,11 +252,6 @@ fn enable_language_profile(langid: u16, by_default: bool) {
                 };
                 if let Err(e) = profiles.EnableLanguageProfile(&CLSID_RC, langid, &PROFILE, true) {
                         log_error(&format!("EnableLanguageProfile {langid:#06x} failed: {e:?}"));
-                }
-                if by_default {
-                        if let Err(e) = profiles.EnableLanguageProfileByDefault(&CLSID_RC, langid, &PROFILE, true) {
-                                log_error(&format!("EnableLanguageProfileByDefault {langid:#06x} failed: {e:?}"));
-                        }
                 }
                 // Old Hong Kong installs also enabled 0x0404. Turn that copy off
                 // so the language list keeps a single R-Cantonese row.
@@ -360,6 +351,7 @@ fn sweep_tips_in(hive: HKEY, root: &str, keep: Option<&[&str]>) {
 /// A custom zh-HK KLID — the `[de]`-prefixed range is user/IME-defined; the
 /// old IMM32/`0C04:` paths registered `e0000c04`-style ids and ILOT tipped
 /// `d0010c04`-style ones, so anything `[de]*0c04` is our residue.
+/// The stock Hong Kong layout `00000c04` is not residue. Do not delete it here.
 fn is_dead_zhhk_klid(s: &str) -> bool {
         let s = s.to_lowercase();
         s.len() == 8 && (s.starts_with('e') || s.starts_with('d')) && s.ends_with("0c04")
@@ -804,8 +796,9 @@ fn drop_stale_hk_tip() {
 /// allowed. Also adds the language's US keyboard when the
 /// language itself is missing. Skips ILOT once the tip is already listed —
 /// repeating it rewrites the user's input-method configuration. Returns
-/// whether this call added the tip. Flags stay 0, same as Weasel's old
-/// InstallLayoutOrTip call: that does not set ILOT_DEFPROFILE.
+/// whether this call added the tip. Flags stay 0: do not pass
+/// `ILOT_DEFPROFILE` or `ILOT_DEFUSER4`. The default input method is the
+/// user's Windows Settings choice.
 fn ensure_lang_tip(langid: u16, tags: &[&str]) -> bool {
         unsafe {
                 if !user_has_language_tag(tags) {
