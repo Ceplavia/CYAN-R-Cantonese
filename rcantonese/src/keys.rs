@@ -298,7 +298,11 @@ pub fn test_key(
                         globals::log(&format!("test_key: eat code={code:#04x} wch={wch:#06x} cat={:?} func={:?}", key_state.category, key_state.function));
                         return Some((key_state, code, wch));
                 }
-                if !is_shifting
+                // `-` `=` `[` `]` page a reading candidate list. On the
+                // punctuation menu they are symbols: "[" then "]" must commit
+                // the selected 「 and open the "]" list, not turn the page.
+                if state.candidate_mode != CandidateMode::Punctuation
+                        && !is_shifting
                         && matches!(key_state.function, KeystrokeFunction::MovePageUp | KeystrokeFunction::MovePageDown)
                 {
                         return Some((key_state, code, wch));
