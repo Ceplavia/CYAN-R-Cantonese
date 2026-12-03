@@ -1,6 +1,8 @@
 // Converter — merge lexicons and produce Candidates. Port of Converter.cpp.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use crate::db::ImeDatabase;
 use crate::types::*;
 use crate::variants::{convert_text, CharacterStandard};
@@ -64,6 +66,8 @@ pub fn dispatch(
 
 pub fn transform(database: &ImeDatabase, lexicons: &[Lexicon], romanization_form: RomanizationForm, standard: CharacterStandard) -> Vec<Candidate> {
         let mut result: Vec<Candidate> = Vec::with_capacity(lexicons.len());
+        let mut cantonese_index: HashMap<String, usize> = HashMap::with_capacity(lexicons.len());
+        let mut seen_other: HashSet<(String, Option<String>)> = HashSet::new();
         for lexicon in lexicons {
                 let display_text = if lexicon.is_cantonese() {
                         Some(convert_text(database, &lexicon.text, standard))
@@ -83,10 +87,8 @@ pub fn transform(database: &ImeDatabase, lexicons: &[Lexicon], romanization_form
                 // shows once — all romanizations join the comment
                 // (「上 soeng6/soeng5」 instead of two rows).
                 if candidate.lexicon.is_cantonese() {
-                        if let Some(existing) = result
-                                .iter_mut()
-                                .find(|c: &&mut Candidate| c.lexicon.is_cantonese() && c.text == candidate.text)
-                        {
+                        if let Some(&idx) = cantonese_index.get(&candidate.text) {
+                                let existing = &mut result[idx];
                                 if let Some(reading) = candidate.comment {
                                         match &mut existing.comment {
                                                 Some(comment) => {
@@ -100,8 +102,12 @@ pub fn transform(database: &ImeDatabase, lexicons: &[Lexicon], romanization_form
                                 }
                                 continue;
                         }
+                        let idx = result.len();
+                        cantonese_index.insert(candidate.text.clone(), idx);
+                        result.push(candidate);
+                        continue;
                 }
-                if !result.contains(&candidate) {
+                if seen_other.insert((candidate.text.clone(), candidate.comment.clone())) {
                         result.push(candidate);
                 }
         }

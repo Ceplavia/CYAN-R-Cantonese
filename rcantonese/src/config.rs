@@ -33,10 +33,14 @@ pub fn active_settings_path() -> PathBuf {
 }
 
 fn real_user_dir() -> PathBuf {
-        known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData, windows::Win32::UI::Shell::KF_FLAG_NO_PACKAGE_REDIRECTION)
-                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-                .unwrap_or_else(std::env::temp_dir)
-                .join("RCantonese")
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+                known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData, windows::Win32::UI::Shell::KF_FLAG_NO_PACKAGE_REDIRECTION)
+                        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("RCantonese")
+        })
+        .clone()
 }
 
 fn known_folder(id: &windows::core::GUID, flags: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG) -> Option<PathBuf> {
@@ -70,8 +74,13 @@ fn registry_user_dir() -> Option<PathBuf> {
         }
 }
 
-/// Record the absolute directory, the same way Weasel records `RimeUserDir`.
+/// Record the absolute directory once per process, the same way Weasel
+/// records `RimeUserDir`.
 pub fn remember_user_dir() {
+        static RECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if RECORDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+        }
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ};
         let dir = real_user_dir();
@@ -347,10 +356,17 @@ fn fetch_document() -> Option<String> {
         Some(text)
 }
 
+/// Drop the in-process settings cache so the next read fetches fresh bytes
+/// (used on explicit reload broadcasts).
+pub fn invalidate_cache() {
+        let mut guard = DOCUMENT.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+}
+
 fn fresh_document() -> Option<String> {
         let guard = DOCUMENT.lock().unwrap_or_else(|e| e.into_inner());
         let cached = guard.as_ref()?;
-        if cached.at.elapsed() < std::time::Duration::from_millis(400) {
+        if cached.at.elapsed() < std::time::Duration::from_millis(1500) {
                 Some(cached.text.clone())
         } else {
                 None
@@ -370,7 +386,7 @@ fn read_settings_pipe() -> Option<String> {
         use windows::Win32::System::Pipes::WaitNamedPipeW;
         unsafe {
                 for _ in 0..2 {
-                        if !WaitNamedPipeW(SETTINGS_PIPE, 50).as_bool() {
+                        if !WaitNamedPipeW(SETTINGS_PIPE, 15).as_bool() {
                                 return None;
                         }
                         let Ok(handle) = CreateFileW(SETTINGS_PIPE, 0x8000_0000, FILE_SHARE_READ, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) else {
@@ -551,6 +567,7 @@ pub fn save(settings: &ImeSettings) -> std::io::Result<()> {
                 globals::log_error(&format!("config save failed: {e:?}"));
                 return Err(e);
         }
+        store_document(&content);
         remember_user_dir();
         Ok(())
 }

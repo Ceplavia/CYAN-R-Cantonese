@@ -1,6 +1,9 @@
 // Character standard / variant conversion — mirrors CharacterStandard.cpp.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::db::ImeDatabase;
 use crate::phrases::{MUTILATED_PHRASES, PRC_GENERAL_PHRASES};
 
@@ -90,47 +93,56 @@ pub fn is_ideographic_code_point(code_point: u32) -> bool {
 
 const MIN_PHRASE_LENGTH: usize = 2;
 
-fn find_phrase<'a>(text: &str, phrases: &'a [(&'a str, &'a str)]) -> Option<&'a str> {
-        phrases.iter().find(|(source, _)| *source == text).map(|(_, target)| *target)
+struct PhraseTable {
+        map: HashMap<&'static str, &'static str>,
+        max_len: usize,
 }
 
-fn max_phrase_length(phrases: &[(&str, &str)]) -> usize {
-        phrases
-                .iter()
-                .map(|(source, _)| source.chars().count())
-                .max()
-                .unwrap_or(0)
-                .max(MIN_PHRASE_LENGTH)
+fn build_phrase_table(phrases: &'static [(&'static str, &'static str)]) -> PhraseTable {
+        let mut map = HashMap::with_capacity(phrases.len());
+        let mut max_len = MIN_PHRASE_LENGTH;
+        for &(source, target) in phrases {
+                map.entry(source).or_insert(target);
+                max_len = max_len.max(source.chars().count());
+        }
+        PhraseTable { map, max_len }
 }
 
-fn convert_segment(database: &ImeDatabase, standard: CharacterStandard, c: char) -> String {
+fn prc_general_table() -> &'static PhraseTable {
+        static TABLE: OnceLock<PhraseTable> = OnceLock::new();
+        TABLE.get_or_init(|| build_phrase_table(PRC_GENERAL_PHRASES))
+}
+
+fn mutilated_table() -> &'static PhraseTable {
+        static TABLE: OnceLock<PhraseTable> = OnceLock::new();
+        TABLE.get_or_init(|| build_phrase_table(MUTILATED_PHRASES))
+}
+
+fn convert_char(map: &HashMap<u32, u32>, c: char) -> char {
         let code = c as u32;
         if !is_ideographic_code_point(code) {
-                return c.to_string();
+                return c;
         }
-        match database.query_variant_target(standard, code) {
-                Some(target) => char::from_u32(target).map(|t| t.to_string()).unwrap_or_else(|| c.to_string()),
-                None => c.to_string(),
-        }
+        map.get(&code).and_then(|&target| char::from_u32(target)).unwrap_or(c)
 }
 
 /// Greedy phrase-aware conversion: match longest phrase first, then per-scalar lookup.
-fn greedy_phrase_convert(
-        database: &ImeDatabase,
-        standard: CharacterStandard,
-        chars: &[char],
-        phrases: &[(&str, &str)],
-) -> String {
-        let max_len = max_phrase_length(phrases);
-        let mut result = String::new();
+fn greedy_phrase_convert(map: &HashMap<u32, u32>, text: &str, chars: &[char], table: &PhraseTable) -> String {
+        let mut byte_offsets: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+        for (idx, _) in text.char_indices() {
+                byte_offsets.push(idx);
+        }
+        byte_offsets.push(text.len());
+
+        let mut result = String::with_capacity(text.len());
         let mut index = 0;
         while index < chars.len() {
                 let remaining = chars.len() - index;
-                let limit = max_len.min(remaining);
+                let limit = table.max_len.min(remaining);
                 let mut matched = false;
                 for length in (MIN_PHRASE_LENGTH..=limit).rev() {
-                        let candidate: String = chars[index..index + length].iter().collect();
-                        if let Some(replacement) = find_phrase(&candidate, phrases) {
+                        let slice = &text[byte_offsets[index]..byte_offsets[index + length]];
+                        if let Some(&replacement) = table.map.get(slice) {
                                 result.push_str(replacement);
                                 index += length;
                                 matched = true;
@@ -138,7 +150,7 @@ fn greedy_phrase_convert(
                         }
                 }
                 if !matched {
-                        result.push_str(&convert_segment(database, standard, chars[index]));
+                        result.push(convert_char(map, chars[index]));
                         index += 1;
                 }
         }
@@ -155,25 +167,35 @@ pub fn convert_text(database: &ImeDatabase, text: &str, standard: CharacterStand
                 _ => {}
         }
 
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-                return text.to_string();
+        if text.is_empty() {
+                return String::new();
         }
 
-        match standard {
-                CharacterStandard::PRCGeneral | CharacterStandard::Mutilated => {
-                        let phrases = if standard == CharacterStandard::PRCGeneral { PRC_GENERAL_PHRASES } else { MUTILATED_PHRASES };
-                        if chars.len() == 1 {
-                                return convert_segment(database, standard, chars[0]);
+        database
+                .with_variant_map(standard, |map| match standard {
+                        CharacterStandard::PRCGeneral | CharacterStandard::Mutilated => {
+                                let table = if standard == CharacterStandard::PRCGeneral {
+                                        prc_general_table()
+                                } else {
+                                        mutilated_table()
+                                };
+                                let chars: Vec<char> = text.chars().collect();
+                                if chars.len() == 1 {
+                                        return convert_char(map, chars[0]).to_string();
+                                }
+                                if let Some(&replacement) = table.map.get(text) {
+                                        return replacement.to_string();
+                                }
+                                if chars.len() == 2 {
+                                        let mut out = String::with_capacity(text.len());
+                                        for c in chars {
+                                                out.push(convert_char(map, c));
+                                        }
+                                        return out;
+                                }
+                                greedy_phrase_convert(map, text, &chars, table)
                         }
-                        if let Some(replacement) = find_phrase(text, phrases) {
-                                return replacement.to_string();
-                        }
-                        if chars.len() == 2 {
-                                return chars.iter().map(|c| convert_segment(database, standard, *c)).collect();
-                        }
-                        greedy_phrase_convert(database, standard, &chars, phrases)
-                }
-                _ => chars.iter().map(|c| convert_segment(database, standard, *c)).collect(),
-        }
+                        _ => text.chars().map(|c| convert_char(map, c)).collect(),
+                })
+                .unwrap_or_else(|| text.to_string())
 }

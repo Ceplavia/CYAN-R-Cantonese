@@ -294,7 +294,9 @@ impl CandidateWindow {
 
         fn invalidate(&self) {
                 unsafe {
-                        let _ = InvalidateRect(Some(self.hwnd), None, true);
+                        // Double-buffered paint() fills the whole client rect,
+                        // so skip WM_ERASEBKGND to avoid flicker.
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
         }
 }
@@ -618,7 +620,7 @@ fn move_candidate_to(hwnd: HWND, window_state: &std::sync::Arc<Mutex<CandidateWi
         let (w, h) = (width.max(80), height.max(24));
         let (nx, ny) = CandidateWindow::clamp_to_work_area(rect.left, rect.bottom + 2, w, h, rect.top);
         unsafe {
-                let _ = MoveWindow(hwnd, nx, ny, w, h, true);
+                let _ = MoveWindow(hwnd, nx, ny, w, h, false);
         }
 }
 
@@ -690,6 +692,8 @@ unsafe extern "system" fn candidate_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARA
                         // keyboard focus off the host edit (Start / UWP then
                         // kills the composition). Refuse activation.
                         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                        // paint() double-buffers and fills the full client rect.
+                        WM_ERASEBKGND => LRESULT(1),
                         WM_PAINT => {
                                 let mut ps = PAINTSTRUCT::default();
                                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -928,7 +932,7 @@ impl CandidateListPresenter {
                                         obj.get().deferred_end();
                                 }
                         } else {
-                                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push((unk, DEFER_END)));
+                                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push_back((unk, DEFER_END)));
                                 crate::tray::post_deferred_ui();
                         }
                 }
@@ -1159,7 +1163,7 @@ impl CandidateListPresenter {
                                         // the full list. Ask the host to read again
                                         // now that only the current page is visible.
                                         if let Some(unk) = refresh_unk.clone() {
-                                                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push((unk, DEFER_UPDATE)));
+                                                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push_back((unk, DEFER_UPDATE)));
                                                 crate::tray::post_deferred_ui();
                                         }
                                         return Ok(());
@@ -1169,7 +1173,7 @@ impl CandidateListPresenter {
                                 unsafe {
                                         if is_show && !bridge_detected.load(Ordering::Relaxed) {
                                                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                                let _ = InvalidateRect(Some(hwnd), None, true);
+                                                let _ = InvalidateRect(Some(hwnd), None, false);
                                         }
                                 }
                                 Ok(())
@@ -1224,7 +1228,7 @@ impl CandidateListPresenter {
                         }
                         return;
                 }
-                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push((unk, op)));
+                DEFERRED_UI_OPS.with(|q| q.borrow_mut().push_back((unk, op)));
                 crate::tray::post_deferred_ui();
         }
 
@@ -1346,16 +1350,14 @@ const DEFER_UPDATE: u8 = 1;
 const DEFER_END: u8 = 2;
 
 thread_local! {
-        static DEFERRED_UI_OPS: std::cell::RefCell<Vec<(IUnknown, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DEFERRED_UI_OPS: std::cell::RefCell<std::collections::VecDeque<(IUnknown, u8)>> =
+                const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 pub fn run_deferred_ui_ops() {
         loop {
                 // FIFO — BEGIN must precede the UPDATE/END ops queued behind it.
-                let next = DEFERRED_UI_OPS.with(|q| {
-                        let mut q = q.borrow_mut();
-                        if q.is_empty() { None } else { Some(q.remove(0)) }
-                });
+                let next = DEFERRED_UI_OPS.with(|q| q.borrow_mut().pop_front());
                 let Some((unk, op)) = next else { break };
                 let Ok(obj) = ComObject::<CandidateListPresenter>::cast_from(&unk) else { continue };
                 match op {

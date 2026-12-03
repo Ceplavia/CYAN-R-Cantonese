@@ -83,9 +83,10 @@ fn suffix_anchor_text(romanization: &str, prefix_len_chars: usize) -> String {
 }
 
 pub fn distinct(items: Vec<Lexicon>) -> Vec<Lexicon> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
         let mut result: Vec<Lexicon> = Vec::with_capacity(items.len());
         for item in items {
-                if !result.contains(&item) {
+                if seen.insert(item.clone()) {
                         result.push(item);
                 }
         }
@@ -611,13 +612,17 @@ impl CoreImeEngine {
                 full_input.extend(gained_matched);
                 let full_input = distinct(full_input);
 
-                let mut fetched = Vec::new();
-                fetched.extend(first(full_input.clone(), 10));
-                fetched.extend(first(sorted(&mut full_input.clone()), 10));
-                fetched.extend(first(not_ideal_queried.clone(), 10));
-                fetched.extend(first(sorted_by_number(&mut not_ideal_queried.clone()), 10));
-                fetched.extend(full_input.iter().cloned());
-                fetched.extend(not_ideal_queried.iter().cloned());
+                let mut fetched = Vec::with_capacity(full_input.len() + not_ideal_queried.len() + 40);
+                fetched.extend(full_input.iter().take(10).cloned());
+                let mut full_order: Vec<usize> = (0..full_input.len()).collect();
+                full_order.sort_by(|&a, &b| full_input[a].cmp(&full_input[b]));
+                fetched.extend(full_order.into_iter().take(10).map(|i| full_input[i].clone()));
+                fetched.extend(not_ideal_queried.iter().take(10).cloned());
+                let mut not_ideal_order: Vec<usize> = (0..not_ideal_queried.len()).collect();
+                not_ideal_order.sort_by_key(|&i| not_ideal_queried[i].number);
+                fetched.extend(not_ideal_order.into_iter().take(10).map(|i| not_ideal_queried[i].clone()));
+                fetched.extend(full_input);
+                fetched.extend(not_ideal_queried);
                 let fetched = distinct(fetched);
 
                 if fetched.is_empty() {
@@ -1129,6 +1134,40 @@ mod tests {
                 let engine = CoreImeEngine::prepare_path(&db_path()).unwrap();
                 let rows = engine.database.query_cangjie_by_prefix(crate::db::CangjieVariant::Cangjie5, "onf", 10);
                 assert!(!rows.is_empty(), "expected cangjie rows for prefix onf");
+        }
+
+        #[test]
+        fn variant_conversion_and_long_segment_stay_fast() {
+                let engine = CoreImeEngine::prepare_path(&db_path()).unwrap();
+                // Simplified phrase + single-char conversion via cached variant map.
+                assert_eq!(
+                        engine.convert_text("繁體字", CharacterStandard::Mutilated),
+                        "繁体字"
+                );
+                // Pathological ambiguous input stays bounded and fast.
+                let long_keys = keys("aaaaaaaaaaaaaaaaaaaa");
+                let t0 = std::time::Instant::now();
+                let seg = engine.segment(&long_keys);
+                let seg_ms = t0.elapsed().as_millis();
+                assert!(!seg.is_empty());
+                assert!(seg_ms < 500, "long ambiguous segmentation took {seg_ms}ms");
+
+                // Warmed keystroke pipeline under Simplified conversion.
+                let query_keys = keys("heunggong");
+                let t1 = std::time::Instant::now();
+                for _ in 0..20 {
+                        let seg = engine.segment(&query_keys);
+                        let sug = engine.suggest(&query_keys, &seg, true);
+                        let cands = crate::converter::transform(
+                                &engine.database,
+                                &sug,
+                                RomanizationForm::Full,
+                                CharacterStandard::Mutilated,
+                        );
+                        assert!(cands.iter().any(|c| c.text == "香港"));
+                }
+                let avg_us = t1.elapsed().as_micros() / 20;
+                eprintln!("heunggong + simplified transform avg: {avg_us} us");
         }
 }
 

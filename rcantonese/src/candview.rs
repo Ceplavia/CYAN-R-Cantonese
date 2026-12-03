@@ -111,6 +111,54 @@ pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, caret_top: i32) -> (i3
 
 // -- fonts / text ------------------------------------------------------------
 
+struct CachedFont {
+        size: u32,
+        font: HFONT,
+}
+
+struct FontCache {
+        entries: Vec<CachedFont>,
+}
+
+impl FontCache {
+        const fn new() -> Self {
+                Self { entries: Vec::new() }
+        }
+
+        fn get(&mut self, size: u32) -> HFONT {
+                if let Some(entry) = self.entries.iter().find(|e| e.size == size) {
+                        return entry.font;
+                }
+                if self.entries.len() >= 8 {
+                        let evicted = self.entries.remove(0);
+                        unsafe {
+                                let _ = DeleteObject(evicted.font.into());
+                        }
+                }
+                let font = make_font(size);
+                self.entries.push(CachedFont { size, font });
+                font
+        }
+}
+
+impl Drop for FontCache {
+        fn drop(&mut self) {
+                for entry in self.entries.drain(..) {
+                        unsafe {
+                                let _ = DeleteObject(entry.font.into());
+                        }
+                }
+        }
+}
+
+thread_local! {
+        static FONT_CACHE: std::cell::RefCell<FontCache> = const { std::cell::RefCell::new(FontCache::new()) };
+}
+
+fn cached_font(size: u32) -> HFONT {
+        FONT_CACHE.with(|cache| cache.borrow_mut().get(size))
+}
+
 pub fn make_font(size: u32) -> HFONT {
         unsafe {
                 CreateFontW(
@@ -170,9 +218,9 @@ pub fn measure_width<R: RowLike>(hwnd: HWND, rows: &[R], selection: usize, page_
                 if hdc.is_invalid() {
                         return 200;
                 }
-                let num_font = make_font(style.number_font_size);
-                let cand_font = make_font(style.candidate_font_size);
-                let cmt_font = make_font(style.comment_font_size);
+                let num_font = cached_font(style.number_font_size);
+                let cand_font = cached_font(style.candidate_font_size);
+                let cmt_font = cached_font(style.comment_font_size);
                 let mut max_cx = 40i32;
                 if !preedit.is_empty() {
                         let wide: Vec<u16> = preedit.encode_utf16().collect();
@@ -193,9 +241,6 @@ pub fn measure_width<R: RowLike>(hwnd: HWND, rows: &[R], selection: usize, page_
                                 + text_width(hdc, cmt_font, &comment);
                         max_cx = max_cx.max(cx);
                 }
-                let _ = DeleteObject(num_font.into());
-                let _ = DeleteObject(cand_font.into());
-                let _ = DeleteObject(cmt_font.into());
                 let _ = ReleaseDC(Some(hwnd), hdc);
                 (max_cx + 16).max(120)
         }
@@ -219,34 +264,58 @@ pub fn paint<R: RowLike>(
         unsafe {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
+                let width = (client.right - client.left).max(1);
+                let height = (client.bottom - client.top).max(1);
+
+                // Double-buffer into an off-screen DC so rapid keystrokes
+                // never flash the erased background before glyphs land.
+                let mem_dc = CreateCompatibleDC(Some(hdc));
+                let (draw_dc, mem_bmp, old_bmp) = if !mem_dc.is_invalid() {
+                        let bmp = CreateCompatibleBitmap(hdc, width, height);
+                        if !bmp.is_invalid() {
+                                let old = SelectObject(mem_dc, bmp.into());
+                                (mem_dc, bmp, old)
+                        } else {
+                                let _ = DeleteDC(mem_dc);
+                                (hdc, HBITMAP::default(), HGDIOBJ::default())
+                        }
+                } else {
+                        (hdc, HBITMAP::default(), HGDIOBJ::default())
+                };
+
                 let brush = CreateSolidBrush(COLORREF(style.back_color));
-                FillRect(hdc, &client, brush);
+                FillRect(draw_dc, &client, brush);
                 let _ = DeleteObject(brush.into());
                 if rows.is_empty() && preedit.is_empty() {
+                        if !mem_bmp.is_invalid() {
+                                let _ = BitBlt(hdc, 0, 0, width, height, Some(draw_dc), 0, 0, SRCCOPY);
+                                SelectObject(draw_dc, old_bmp);
+                                let _ = DeleteObject(mem_bmp.into());
+                                let _ = DeleteDC(draw_dc);
+                        }
                         return;
                 }
                 let rh = row_height(style);
                 let (start, end) = page_bounds(rows.len(), selection, page_size);
                 let end = end.min(rows.len().saturating_sub(1));
-                let num_font = make_font(style.number_font_size);
-                let cand_font = make_font(style.candidate_font_size);
-                let cmt_font = make_font(style.comment_font_size);
-                // Restore the DC's original font before deleting ours —
-                // DeleteObject on a still-selected font fails silently.
+                let num_font = cached_font(style.number_font_size);
+                let cand_font = cached_font(style.candidate_font_size);
+                let cmt_font = cached_font(style.comment_font_size);
+                // Restore the DC's original font before releasing/deleting DC.
                 let mut orig_font = HGDIOBJ::default();
                 let mut max_right = 0i32;
                 let mut y_off = 4i32;
                 if !preedit.is_empty() {
                         let mut wide: Vec<u16> = preedit.encode_utf16().collect();
-                        SetTextColor(hdc, COLORREF(style.text_color));
-                        let old = SelectObject(hdc, cand_font.into());
+                        SetTextColor(draw_dc, COLORREF(style.text_color));
+                        let old = SelectObject(draw_dc, cand_font.into());
                         if orig_font.is_invalid() {
                                 orig_font = old;
                         }
                         let mut rc = RECT { left: 8, top: y_off, right: 4096, bottom: y_off + rh };
-                        SetBkMode(hdc, TRANSPARENT);
-                        DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
-                        max_right = max_right.max(8 + text_width(hdc, cand_font, &wide));
+                        SetBkMode(draw_dc, TRANSPARENT);
+                        DrawTextW(draw_dc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+                        max_right = max_right.max(8 + text_width(draw_dc, cand_font, &wide));
                         y_off += rh;
                 }
                 let mut shown = 0usize; // numbering counts only non-separator rows
@@ -256,53 +325,56 @@ pub fn paint<R: RowLike>(
                         let mut rc = RECT { left: 0, top: y, right: 4096, bottom: y + rh };
                         if item.row_separator() {
                                 let pen = CreatePen(PS_SOLID, 1, COLORREF(style.comment_color));
-                                let old_pen = SelectObject(hdc, pen.into());
+                                let old_pen = SelectObject(draw_dc, pen.into());
                                 let mid = y + rh / 2;
-                                let _ = MoveToEx(hdc, 8, mid, None);
-                                let _ = LineTo(hdc, client.right - 8, mid);
-                                SelectObject(hdc, old_pen);
+                                let _ = MoveToEx(draw_dc, 8, mid, None);
+                                let _ = LineTo(draw_dc, client.right - 8, mid);
+                                SelectObject(draw_dc, old_pen);
                                 let _ = DeleteObject(pen.into());
                                 continue;
                         }
                         shown += 1;
                         if index == selection {
                                 let brush = CreateSolidBrush(COLORREF(style.select_color));
-                                FillRect(hdc, &rc, brush);
+                                FillRect(draw_dc, &rc, brush);
                                 let _ = DeleteObject(brush.into());
                         }
-                        SetBkMode(hdc, TRANSPARENT);
+                        SetBkMode(draw_dc, TRANSPARENT);
                         let mut x = 8;
                         let mut label: Vec<u16> = format!("{}.", shown).encode_utf16().collect();
-                        SetTextColor(hdc, COLORREF(style.text_color));
+                        SetTextColor(draw_dc, COLORREF(style.text_color));
                         if orig_font.is_invalid() {
-                                orig_font = SelectObject(hdc, num_font.into());
+                                orig_font = SelectObject(draw_dc, num_font.into());
                         } else {
-                                SelectObject(hdc, num_font.into());
+                                SelectObject(draw_dc, num_font.into());
                         }
                         rc.left = x;
-                        DrawTextW(hdc, &mut label, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
-                        x += text_width(hdc, num_font, &label);
+                        DrawTextW(draw_dc, &mut label, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+                        x += text_width(draw_dc, num_font, &label);
                         let mut wide: Vec<u16> = format!(" {}", item.row_text()).encode_utf16().collect();
-                        SelectObject(hdc, cand_font.into());
+                        SelectObject(draw_dc, cand_font.into());
                         rc.left = x;
-                        DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
-                        x += text_width(hdc, cand_font, &wide);
+                        DrawTextW(draw_dc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+                        x += text_width(draw_dc, cand_font, &wide);
                         if !item.row_comment().is_empty() {
                                 let mut comment: Vec<u16> = format!("  {}", item.row_comment()).encode_utf16().collect();
-                                SelectObject(hdc, cmt_font.into());
+                                SelectObject(draw_dc, cmt_font.into());
                                 rc.left = x;
-                                SetTextColor(hdc, COLORREF(style.comment_color));
-                                DrawTextW(hdc, &mut comment, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
-                                x += text_width(hdc, cmt_font, &comment);
+                                SetTextColor(draw_dc, COLORREF(style.comment_color));
+                                DrawTextW(draw_dc, &mut comment, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+                                x += text_width(draw_dc, cmt_font, &comment);
                         }
                         max_right = max_right.max(x);
                 }
                 if !orig_font.is_invalid() {
-                        SelectObject(hdc, orig_font);
+                        SelectObject(draw_dc, orig_font);
                 }
-                let _ = DeleteObject(num_font.into());
-                let _ = DeleteObject(cand_font.into());
-                let _ = DeleteObject(cmt_font.into());
+                if !mem_bmp.is_invalid() {
+                        let _ = BitBlt(hdc, 0, 0, width, height, Some(draw_dc), 0, 0, SRCCOPY);
+                        SelectObject(draw_dc, old_bmp);
+                        let _ = DeleteObject(mem_bmp.into());
+                        let _ = DeleteDC(draw_dc);
+                }
                 // Self-correct the window width using the real rendered extent.
                 let needed = max_right + 8;
                 let _ = GetClientRect(hwnd, &mut client);

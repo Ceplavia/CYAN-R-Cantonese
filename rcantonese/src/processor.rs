@@ -588,8 +588,9 @@ impl Processor {
                 if self.input_keys.is_empty() {
                         return None;
                 }
+                self.ensure_suggestions();
                 let current_input_text = self.current_input_text();
-                let suggestions = self.input_suggestions().to_vec();
+                let suggestions = &self.cached_suggestions;
                 if !suggestions.is_empty() {
                         let method = self.current_reverse_lookup_method();
                         let is_reverse = method != ReverseLookupMethod::None;
@@ -607,13 +608,13 @@ impl Processor {
                                 return Some(preview_mark_normalized(&self.input_events));
                         }
                         if is_reverse && is_peculiar {
-                                return Some(self.reverse_lookup_reading_text(&suggestions, true));
+                                return Some(self.reverse_lookup_reading_text(suggestions, true));
                         }
                         if matched_input_count < input_length {
                                 return Some(current_input_text);
                         }
                         let text = if is_reverse {
-                                self.reverse_lookup_reading_text(&suggestions, false)
+                                self.reverse_lookup_reading_text(suggestions, false)
                         } else {
                                 suggestions[0].lexicon.mark.clone()
                         };
@@ -644,8 +645,8 @@ impl Processor {
                                 })
                                 .collect();
                 }
-                let suggestions = self.input_suggestions().to_vec();
-                if suggestions.is_empty() {
+                self.ensure_suggestions();
+                if self.cached_suggestions.is_empty() {
                         return Vec::new();
                 }
                 let is_reverse = self.is_reverse_lookup_buffer();
@@ -654,7 +655,7 @@ impl Processor {
                 } else {
                         0
                 };
-                suggestions
+                self.cached_suggestions
                         .iter()
                         .map(|suggestion| CandidateItem {
                                 text: suggestion.text.clone(),
@@ -716,32 +717,33 @@ impl Processor {
                 standard_for_variant(self.settings.character_variant)
         }
 
-        /// Port of GetInputSuggestions — cached by input text + method.
-        pub fn input_suggestions(&mut self) -> &[Candidate] {
+        /// Refresh `cached_suggestions` when input text or lookup method changed.
+        fn ensure_suggestions(&mut self) {
                 let input_text = text_from_keys(&self.input_keys);
                 let method = reverse_lookup_method_from_keys(&self.input_keys);
                 let Some(engine) = &self.engine else {
                         self.cached_input_text = input_text;
                         self.cached_method = method;
                         self.cached_suggestions.clear();
-                        return &self.cached_suggestions;
+                        return;
                 };
                 if input_text != self.cached_input_text || method != self.cached_method {
                         self.cached_input_text = input_text;
                         self.cached_method = method;
                         if method == ReverseLookupMethod::None {
+                                let segmentation = engine.segment(&self.input_keys);
                                 let memory_suggestions = {
                                         let memory = self.memory.lock().ok();
                                         match memory {
                                                 Some(memory) => memory.suggest(
                                                         &self.input_keys,
-                                                        &engine.segment(&self.input_keys),
+                                                        &segmentation,
                                                         &engine.segmenter,
                                                 ),
                                                 None => Vec::new(),
                                         }
                                 };
-                                let queried = engine.suggest(&self.input_keys, &engine.segment(&self.input_keys), true);
+                                let queried = engine.suggest(&self.input_keys, &segmentation, true);
                                 // Plain-text (English word) candidates only when no Chinese
                                 // candidates matched — diverges from upstream which ranks them
                                 // above queried lexicons.
@@ -750,7 +752,7 @@ impl Processor {
                                 } else {
                                         Vec::new()
                                 };
-                                let symbols = engine.search_symbols(&self.input_keys, &engine.segment(&self.input_keys));
+                                let symbols = engine.search_symbols(&self.input_keys, &segmentation);
                                 self.cached_suggestions = crate::converter::dispatch(
                                         &engine.database,
                                         &memory_suggestions,
@@ -780,6 +782,11 @@ impl Processor {
                                 self.cached_suggestions = suggestions;
                         }
                 }
+        }
+
+        /// Port of GetInputSuggestions — cached by input text + method.
+        pub fn input_suggestions(&mut self) -> &[Candidate] {
+                self.ensure_suggestions();
                 &self.cached_suggestions
         }
 

@@ -292,14 +292,37 @@ fn post_to_tray(msg: u32, wparam: WPARAM, lparam: LPARAM) {
 }
 
 /// Find a tray window that is genuinely owned by r-cantonese-tray.exe.
-/// EnumWindows over FindWindow: stale in-process workers from older injected
-/// builds share the class name, and FindWindow might return one of them.
+/// Caches the verified HWND so focus switches and mode updates avoid a
+/// full-desktop EnumWindows + OpenProcess scan; falls back to EnumWindows
+/// only when the cached window is gone or recycled.
 fn find_tray_window() -> Option<HWND> {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        static CACHED_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+        let cached = CACHED_TRAY_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+                let w = hwnd(cached);
+                unsafe {
+                        if IsWindow(Some(w)).as_bool() {
+                                let mut class = [0u16; 64];
+                                let n = GetClassNameW(w, &mut class) as usize;
+                                if n == "RCantoneseTrayIconWnd".len()
+                                        && class[..n].iter().copied().eq("RCantoneseTrayIconWnd".encode_utf16())
+                                {
+                                        return Some(w);
+                                }
+                        }
+                }
+                CACHED_TRAY_HWND.store(0, Ordering::Relaxed);
+        }
+
         unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let hwnds = &mut *(lparam.0 as *mut Vec<isize>);
+                let hwnds = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
                 let mut class = [0u16; 64];
-                let n = GetClassNameW(hwnd, &mut class) as usize;
-                if n > 0 && String::from_utf16_lossy(&class[..n]) == "RCantoneseTrayIconWnd" {
+                let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+                if n == "RCantoneseTrayIconWnd".len()
+                        && class[..n].iter().copied().eq("RCantoneseTrayIconWnd".encode_utf16())
+                {
                         hwnds.push(hwnd.0 as isize);
                 }
                 BOOL(1)
@@ -321,6 +344,9 @@ fn find_tray_window() -> Option<HWND> {
                 } else {
                         stale.push(w);
                 }
+        }
+        if let Some(w) = found {
+                CACHED_TRAY_HWND.store(raw(w), Ordering::Relaxed);
         }
         // Stale in-process workers: tell them to quit — they can never host
         // the icon properly and they shadow the real tray window. Once per
@@ -510,6 +536,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 // Broadcast by the config center after writing
                                 // settings.toml — reload and apply.
                                 globals::guarded_value("tray reload", LRESULT(0), || {
+                                        crate::config::invalidate_cache();
                                         if let Some(processor) = host_processor(hwnd) {
                                                 if let Ok(thread_mgr) = windows::Win32::System::Com::CoCreateInstance::<Option<_>, ITfThreadMgr>(
                                                         &CLSID_TF_ThreadMgr,

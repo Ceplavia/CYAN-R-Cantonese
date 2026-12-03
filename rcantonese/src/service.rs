@@ -503,9 +503,9 @@ impl ITfKeyEventSink_Impl for RCantoneseService_Impl {
                 // while we're inside ActivateEx holding the lock (e.g. LogonUI
                 // advises the sink while its field already has key focus) —
                 // a blocking lock self-deadlocks and froze the secure desktop.
-                // Log every call — focus revocations are the signal we're
-                // hunting for in the game-key-delivery investigation.
-                globals::log_error(&format!("key sink OnSetFocus fForeground={}", fforeground.as_bool()));
+                // Keep this debug-only: release builds must not open/append
+                // the log file synchronously on every focus switch.
+                globals::log(&format!("key sink OnSetFocus fForeground={}", fforeground.as_bool()));
                 Ok(())
         }
 

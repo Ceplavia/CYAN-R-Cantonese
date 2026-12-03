@@ -1,9 +1,11 @@
 // SQLite access layer over the system winsqlite3.dll — mirrors ImeDatabase.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::globals;
 use crate::variants::CharacterStandard;
@@ -45,17 +47,17 @@ unsafe extern "system" {
         fn sqlite3_open_v2(filename: *const c_char, database: *mut *mut Sqlite3, flags: c_int, vfs: *const c_char) -> c_int;
         fn sqlite3_close_v2(database: *mut Sqlite3) -> c_int;
         fn sqlite3_errmsg(database: *mut Sqlite3) -> *const c_char;
-        fn sqlite3_prepare16_v2(database: *mut Sqlite3, sql: *const u16, byte_count: c_int, statement: *mut *mut Sqlite3Statement, tail: *mut *const u16) -> c_int;
+        fn sqlite3_prepare_v2(database: *mut Sqlite3, sql: *const c_char, byte_count: c_int, statement: *mut *mut Sqlite3Statement, tail: *mut *const c_char) -> c_int;
         fn sqlite3_step(statement: *mut Sqlite3Statement) -> c_int;
         fn sqlite3_finalize(statement: *mut Sqlite3Statement) -> c_int;
         fn sqlite3_reset(statement: *mut Sqlite3Statement) -> c_int;
         fn sqlite3_clear_bindings(statement: *mut Sqlite3Statement) -> c_int;
         fn sqlite3_bind_int64(statement: *mut Sqlite3Statement, index: c_int, value: i64) -> c_int;
-        fn sqlite3_bind_text16(statement: *mut Sqlite3Statement, index: c_int, value: *const u16, byte_count: c_int, destructor: isize) -> c_int;
+        fn sqlite3_bind_text(statement: *mut Sqlite3Statement, index: c_int, value: *const c_char, byte_count: c_int, destructor: isize) -> c_int;
         fn sqlite3_column_int64(statement: *mut Sqlite3Statement, column: c_int) -> i64;
         fn sqlite3_column_int(statement: *mut Sqlite3Statement, column: c_int) -> c_int;
-        fn sqlite3_column_text16(statement: *mut Sqlite3Statement, column: c_int) -> *const u16;
-        fn sqlite3_column_bytes16(statement: *mut Sqlite3Statement, column: c_int) -> c_int;
+        fn sqlite3_column_text(statement: *mut Sqlite3Statement, column: c_int) -> *const u8;
+        fn sqlite3_column_bytes(statement: *mut Sqlite3Statement, column: c_int) -> c_int;
         fn sqlite3_busy_timeout(database: *mut Sqlite3, ms: c_int) -> c_int;
         fn sqlite3_exec(
                 database: *mut Sqlite3,
@@ -77,12 +79,14 @@ fn error_message(database: *mut Sqlite3) -> String {
         unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
 }
 
-pub struct Statement {
+/// Borrowed handle to a prepared statement (either owned by `Statement` or
+/// pooled in `ImeDatabase::stmt_cache`).
+pub struct StmtRef {
         database: *mut Sqlite3,
         raw: *mut Sqlite3Statement,
 }
 
-impl Statement {
+impl StmtRef {
         pub fn is_valid(&self) -> bool {
                 !self.raw.is_null()
         }
@@ -92,10 +96,8 @@ impl Statement {
                 }
         }
         pub fn bind_text(&self, index: c_int, value: &str) {
-                let wide: Vec<u16> = value.encode_utf16().collect();
-                let byte_count = (wide.len() * 2) as c_int;
                 unsafe {
-                        sqlite3_bind_text16(self.raw, index, wide.as_ptr(), byte_count, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(self.raw, index, value.as_ptr().cast(), value.len() as c_int, SQLITE_TRANSIENT);
                 }
         }
         pub fn reset(&self) {
@@ -116,13 +118,16 @@ impl Statement {
         }
         pub fn column_text(&self, column: c_int) -> String {
                 unsafe {
-                        let text = sqlite3_column_text16(self.raw, column);
+                        let text = sqlite3_column_text(self.raw, column);
                         if text.is_null() {
                                 return String::new();
                         }
-                        let byte_count = sqlite3_column_bytes16(self.raw, column);
-                        let len = (byte_count as usize) / 2;
-                        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+                        let byte_count = sqlite3_column_bytes(self.raw, column);
+                        if byte_count <= 0 {
+                                return String::new();
+                        }
+                        let bytes = std::slice::from_raw_parts(text, byte_count as usize);
+                        String::from_utf8_lossy(bytes).into_owned()
                 }
         }
         pub fn error_message(&self) -> String {
@@ -130,10 +135,21 @@ impl Statement {
         }
 }
 
+pub struct Statement {
+        inner: StmtRef,
+}
+
+impl std::ops::Deref for Statement {
+        type Target = StmtRef;
+        fn deref(&self) -> &Self::Target {
+                &self.inner
+        }
+}
+
 impl Drop for Statement {
         fn drop(&mut self) {
                 unsafe {
-                        sqlite3_finalize(self.raw);
+                        sqlite3_finalize(self.inner.raw);
                 }
         }
 }
@@ -206,11 +222,36 @@ pub enum CangjieVariant {
 // ImeDatabase
 // ---------------------------------------------------------------------
 
+struct RawStmt(*mut Sqlite3Statement);
+unsafe impl Send for RawStmt {}
+
+fn variant_cache_index(standard: CharacterStandard) -> Option<usize> {
+        match standard {
+                CharacterStandard::Inherited => Some(0),
+                CharacterStandard::HongKong => Some(1),
+                CharacterStandard::Taiwan => Some(2),
+                CharacterStandard::PRCGeneral => Some(3),
+                CharacterStandard::AncientBooksPublishing => Some(4),
+                CharacterStandard::Mutilated => Some(5),
+                _ => None,
+        }
+}
+
 pub struct ImeDatabase {
         raw: *mut Sqlite3,
+        stmt_cache: Mutex<HashMap<&'static str, RawStmt>>,
+        variant_cache: Mutex<[Option<HashMap<u32, u32>>; 6]>,
 }
 
 impl ImeDatabase {
+        fn new(raw: *mut Sqlite3) -> Self {
+                Self {
+                        raw,
+                        stmt_cache: Mutex::new(HashMap::new()),
+                        variant_cache: Mutex::new([None, None, None, None, None, None]),
+                }
+        }
+
         pub fn open(path: &Path) -> Option<Self> {
                 globals::log(&format!("db::open {}", path.display()));
                 let path_text = path.to_str()?;
@@ -228,12 +269,14 @@ impl ImeDatabase {
                         }
                         return None;
                 }
-                let db = Self { raw };
+                let db = Self::new(raw);
                 // Memory-map the file: reads become page faults served by the
-                // shared OS page cache instead of read() syscalls. Hot index
-                // pages stay resident across processes, so a busy disk
-                // (Windows Update churning the cache) can't stall the
-                // keystroke path with cold reads.
+                // shared OS page cache instead of read() syscalls. Cap to
+                // 64 MB on 32-bit so we don't reserve 256 MB of VA space in
+                // every x86 host process (ime.sqlite3 is ~56 MB).
+                #[cfg(target_pointer_width = "32")]
+                db.execute("PRAGMA mmap_size=67108864");
+                #[cfg(not(target_pointer_width = "32"))]
                 db.execute("PRAGMA mmap_size=268435456");
                 db.execute("PRAGMA temp_store=MEMORY");
                 Some(db)
@@ -266,8 +309,15 @@ impl ImeDatabase {
                 unsafe {
                         sqlite3_busy_timeout(raw, 250);
                 }
+                let db = Self::new(raw);
+                // WAL lets multiple injected processes read without blocking on
+                // writers, and NORMAL sync avoids a full disk fsync on every
+                // candidate selection in the host UI thread.
+                db.execute("PRAGMA journal_mode=WAL;");
+                db.execute("PRAGMA synchronous=NORMAL;");
+                db.execute("PRAGMA temp_store=MEMORY;");
                 globals::log("db::open_rw done");
-                Some(Self { raw })
+                Some(db)
         }
 
         pub fn execute(&self, sql: &str) -> bool {
@@ -275,22 +325,47 @@ impl ImeDatabase {
                 unsafe { sqlite3_exec(self.raw, command.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) == SQLITE_OK }
         }
 
-        pub fn prepare(&self, sql: &str) -> Option<Statement> {
+        fn prepare_raw(&self, sql: &str) -> Option<*mut Sqlite3Statement> {
                 if self.raw.is_null() {
                         return None;
                 }
-                // NUL-terminated — byte_count -1 makes sqlite read to NUL.
-                let wide: Vec<u16> = sql.encode_utf16().chain(Some(0)).collect();
                 let mut raw: *mut Sqlite3Statement = ptr::null_mut();
-                let result = unsafe { sqlite3_prepare16_v2(self.raw, wide.as_ptr(), -1, &mut raw, ptr::null_mut()) };
+                let result = unsafe { sqlite3_prepare_v2(self.raw, sql.as_ptr().cast(), sql.len() as c_int, &mut raw, ptr::null_mut()) };
                 if result != SQLITE_OK || raw.is_null() {
                         globals::log_error(&format!("ImeDatabase prepare failed ({result}): {}", error_message(self.raw)));
                         return None;
                 }
-                Some(Statement { database: self.raw, raw })
+                Some(raw)
         }
 
-        fn read_lexicon_rows(&self, statement: &Statement) -> Vec<LexiconRow> {
+        pub fn prepare(&self, sql: &str) -> Option<Statement> {
+                let raw = self.prepare_raw(sql)?;
+                Some(Statement {
+                        inner: StmtRef { database: self.raw, raw },
+                })
+        }
+
+        /// Reuse a compiled statement keyed by static SQL text. Holds the
+        /// statement-pool mutex across bind/step/reset so concurrent callers
+        /// never step the same statement simultaneously.
+        pub fn with_cached_stmt<R>(&self, sql: &'static str, f: impl FnOnce(&StmtRef) -> R) -> Option<R> {
+                let mut cache = self.stmt_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let raw = match cache.get(sql) {
+                        Some(cached) => cached.0,
+                        None => {
+                                let raw = self.prepare_raw(sql)?;
+                                cache.insert(sql, RawStmt(raw));
+                                raw
+                        }
+                };
+                let stmt = StmtRef { database: self.raw, raw };
+                stmt.reset();
+                let result = f(&stmt);
+                stmt.reset();
+                Some(result)
+        }
+
+        fn read_lexicon_rows(statement: &StmtRef) -> Vec<LexiconRow> {
                 let mut rows = Vec::new();
                 while statement.step() {
                         rows.push(LexiconRow {
@@ -302,7 +377,7 @@ impl ImeDatabase {
                 rows
         }
 
-        fn read_shape_rows(&self, statement: &Statement) -> Vec<ShapeRow> {
+        fn read_shape_rows(statement: &StmtRef) -> Vec<ShapeRow> {
                 let mut rows = Vec::new();
                 while statement.step() {
                         rows.push(ShapeRow {
@@ -314,7 +389,7 @@ impl ImeDatabase {
                 rows
         }
 
-        fn read_symbol_rows(&self, statement: &Statement) -> Vec<SymbolRow> {
+        fn read_symbol_rows(statement: &StmtRef) -> Vec<SymbolRow> {
                 let mut rows = Vec::new();
                 while statement.step() {
                         rows.push(SymbolRow {
@@ -336,27 +411,29 @@ impl ImeDatabase {
         // -- lexicon ----------------------------------------------------
 
         pub fn query_lexicon_by_anchors(&self, anchors: i64, char_count: usize, limit: i32) -> Vec<LexiconRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, word, romanization FROM lexicon_core WHERE anchors = ? AND char_count = ? ORDER BY rowid LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, anchors);
-                statement.bind_i64(2, char_count as i64);
-                statement.bind_i64(3, Self::normalize_limit(limit));
-                self.read_lexicon_rows(&statement)
+                        |statement| {
+                                statement.bind_i64(1, anchors);
+                                statement.bind_i64(2, char_count as i64);
+                                statement.bind_i64(3, Self::normalize_limit(limit));
+                                Self::read_lexicon_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_lexicon_by_spell(&self, spell: i64, complexity: i64, limit: i32) -> Vec<LexiconRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, word, romanization FROM lexicon_core WHERE spell = ? AND complexity = ? ORDER BY rowid LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, spell);
-                statement.bind_i64(2, complexity);
-                statement.bind_i64(3, Self::normalize_limit(limit));
-                self.read_lexicon_rows(&statement)
+                        |statement| {
+                                statement.bind_i64(1, spell);
+                                statement.bind_i64(2, complexity);
+                                statement.bind_i64(3, Self::normalize_limit(limit));
+                                Self::read_lexicon_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_syllables(&self) -> Vec<SyllableRow> {
@@ -378,27 +455,29 @@ impl ImeDatabase {
         // -- pinyin -----------------------------------------------------
 
         pub fn query_pinyin_by_spell(&self, spell: i64, complexity: i64, limit: i32) -> Vec<LexiconRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, word, romanization FROM pinyin_lexicon WHERE spell = ? AND complexity = ? ORDER BY rowid LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, spell);
-                statement.bind_i64(2, complexity);
-                statement.bind_i64(3, Self::normalize_limit(limit));
-                self.read_lexicon_rows(&statement)
+                        |statement| {
+                                statement.bind_i64(1, spell);
+                                statement.bind_i64(2, complexity);
+                                statement.bind_i64(3, Self::normalize_limit(limit));
+                                Self::read_lexicon_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_pinyin_by_anchors(&self, anchors: i64, char_count: usize, limit: i32) -> Vec<LexiconRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, word, romanization FROM pinyin_lexicon WHERE anchors = ? AND char_count = ? ORDER BY rowid LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, anchors);
-                statement.bind_i64(2, char_count as i64);
-                statement.bind_i64(3, Self::normalize_limit(limit));
-                self.read_lexicon_rows(&statement)
+                        |statement| {
+                                statement.bind_i64(1, anchors);
+                                statement.bind_i64(2, char_count as i64);
+                                statement.bind_i64(3, Self::normalize_limit(limit));
+                                Self::read_lexicon_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_pinyin_syllables(&self) -> Vec<PinyinSyllableRow> {
@@ -443,9 +522,11 @@ impl ImeDatabase {
                         return self.query_quick_by_exact_code(variant, code);
                 }
                 let Some((exact_sql, _)) = Self::cangjie_columns(variant) else { return Vec::new() };
-                let Some(statement) = self.prepare(exact_sql) else { return Vec::new() };
-                statement.bind_i64(1, code);
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(exact_sql, |statement| {
+                        statement.bind_i64(1, code);
+                        Self::read_shape_rows(statement)
+                })
+                .unwrap_or_default()
         }
 
         pub fn query_cangjie_by_prefix(&self, variant: CangjieVariant, prefix: &str, limit: i32) -> Vec<ShapeRow> {
@@ -453,10 +534,12 @@ impl ImeDatabase {
                         return self.query_quick_by_prefix(variant, prefix, limit);
                 }
                 let Some((_, prefix_sql)) = Self::cangjie_columns(variant) else { return Vec::new() };
-                let Some(statement) = self.prepare(prefix_sql) else { return Vec::new() };
-                statement.bind_text(1, &format!("{prefix}*"));
-                statement.bind_i64(2, Self::normalize_limit(limit));
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(prefix_sql, |statement| {
+                        statement.bind_text(1, &format!("{prefix}*"));
+                        statement.bind_i64(2, Self::normalize_limit(limit));
+                        Self::read_shape_rows(statement)
+                })
+                .unwrap_or_default()
         }
 
         pub fn query_quick_by_exact_code(&self, variant: CangjieVariant, code: i64) -> Vec<ShapeRow> {
@@ -465,9 +548,11 @@ impl ImeDatabase {
                         CangjieVariant::Quick3 => "SELECT rowid, word, q3complex FROM quick_table WHERE q3code = ? ORDER BY rowid;",
                         _ => return Vec::new(),
                 };
-                let Some(statement) = self.prepare(sql) else { return Vec::new() };
-                statement.bind_i64(1, code);
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(sql, |statement| {
+                        statement.bind_i64(1, code);
+                        Self::read_shape_rows(statement)
+                })
+                .unwrap_or_default()
         }
 
         pub fn query_quick_by_prefix(&self, variant: CangjieVariant, prefix: &str, limit: i32) -> Vec<ShapeRow> {
@@ -480,23 +565,26 @@ impl ImeDatabase {
                         }
                         _ => return Vec::new(),
                 };
-                let Some(statement) = self.prepare(sql) else { return Vec::new() };
-                statement.bind_text(1, &format!("{prefix}*"));
-                statement.bind_i64(2, Self::normalize_limit(limit));
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(sql, |statement| {
+                        statement.bind_text(1, &format!("{prefix}*"));
+                        statement.bind_i64(2, Self::normalize_limit(limit));
+                        Self::read_shape_rows(statement)
+                })
+                .unwrap_or_default()
         }
 
         // -- stroke -----------------------------------------------------
 
         pub fn query_stroke_by_code(&self, code: i64, complex: i64) -> Vec<ShapeRow> {
-                let Some(statement) =
-                        self.prepare("SELECT rowid, word, complex FROM stroke_table WHERE code = ? AND complex = ? ORDER BY rowid;")
-                else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, code);
-                statement.bind_i64(2, complex);
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(
+                        "SELECT rowid, word, complex FROM stroke_table WHERE code = ? AND complex = ? ORDER BY rowid;",
+                        |statement| {
+                                statement.bind_i64(1, code);
+                                statement.bind_i64(2, complex);
+                                Self::read_shape_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_stroke_by_pattern(&self, pattern: &str, is_like: bool, limit: i32) -> Vec<ShapeRow> {
@@ -505,117 +593,144 @@ impl ImeDatabase {
                 } else {
                         "SELECT rowid, word, complex FROM stroke_table WHERE stroke GLOB ? ORDER BY complex ASC, rowid ASC LIMIT ?;"
                 };
-                let Some(statement) = self.prepare(sql) else { return Vec::new() };
-                statement.bind_text(1, pattern);
-                statement.bind_i64(2, Self::normalize_limit(limit));
-                self.read_shape_rows(&statement)
+                self.with_cached_stmt(sql, |statement| {
+                        statement.bind_text(1, pattern);
+                        statement.bind_i64(2, Self::normalize_limit(limit));
+                        Self::read_shape_rows(statement)
+                })
+                .unwrap_or_default()
         }
 
         // -- structure ---------------------------------------------------
 
         pub fn query_structure_by_spell(&self, spell: i64, complexity: i64, limit: i32) -> Vec<StructureRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT word, romanization FROM structure_table WHERE spell = ? AND complexity = ? ORDER BY rowid LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, spell);
-                statement.bind_i64(2, complexity);
-                statement.bind_i64(3, Self::normalize_limit(limit));
-                let mut rows = Vec::new();
-                while statement.step() {
-                        rows.push(StructureRow {
-                                word: statement.column_text(0),
-                                romanization: statement.column_text(1),
-                        });
-                }
-                rows
+                        |statement| {
+                                statement.bind_i64(1, spell);
+                                statement.bind_i64(2, complexity);
+                                statement.bind_i64(3, Self::normalize_limit(limit));
+                                let mut rows = Vec::new();
+                                while statement.step() {
+                                        rows.push(StructureRow {
+                                                word: statement.column_text(0),
+                                                romanization: statement.column_text(1),
+                                        });
+                                }
+                                rows
+                        },
+                )
+                .unwrap_or_default()
         }
 
         // -- plain text / symbols / emoji ---------------------------------
 
         pub fn query_plain_texts_by_spell(&self, spell: i64, letter_count: usize) -> Vec<String> {
-                let Some(statement) =
-                        self.prepare("SELECT word FROM plain_text_table WHERE spell = ? AND letter_count = ? ORDER BY rowid;")
-                else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, spell);
-                statement.bind_i64(2, letter_count as i64);
-                let mut words = Vec::new();
-                while statement.step() {
-                        words.push(statement.column_text(0));
-                }
-                words
+                self.with_cached_stmt(
+                        "SELECT word FROM plain_text_table WHERE spell = ? AND letter_count = ? ORDER BY rowid;",
+                        |statement| {
+                                statement.bind_i64(1, spell);
+                                statement.bind_i64(2, letter_count as i64);
+                                let mut words = Vec::new();
+                                while statement.step() {
+                                        words.push(statement.column_text(0));
+                                }
+                                words
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_symbols_by_spell(&self, spell: i64, complexity: i64) -> Vec<SymbolRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, category, unicode_version, code_point, cantonese, romanization FROM symbol_table WHERE spell = ? AND complexity = ? ORDER BY rowid;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, spell);
-                statement.bind_i64(2, complexity);
-                self.read_symbol_rows(&statement)
+                        |statement| {
+                                statement.bind_i64(1, spell);
+                                statement.bind_i64(2, complexity);
+                                Self::read_symbol_rows(statement)
+                        },
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_emoji_sequence(&self) -> Vec<SymbolRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, category, unicode_version, code_point, cantonese, romanization FROM symbol_table WHERE category > 0 AND category < 9 ORDER BY rowid;",
-                ) else {
-                        return Vec::new();
-                };
-                self.read_symbol_rows(&statement)
+                        Self::read_symbol_rows,
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_default_frequent_emojis(&self) -> Vec<SymbolRow> {
-                let Some(statement) = self.prepare(
+                self.with_cached_stmt(
                         "SELECT rowid, category, unicode_version, code_point, cantonese, romanization FROM symbol_table WHERE category = 0 ORDER BY rowid;",
-                ) else {
-                        return Vec::new();
-                };
-                self.read_symbol_rows(&statement)
+                        Self::read_symbol_rows,
+                )
+                .unwrap_or_default()
         }
 
         pub fn query_emoji_skin_target(&self, source: &str) -> Option<String> {
-                let statement = self.prepare("SELECT target FROM emoji_skin_map WHERE source = ? LIMIT 1;")?;
-                statement.bind_text(1, source);
-                statement.step().then(|| statement.column_text(0))
+                self.with_cached_stmt("SELECT target FROM emoji_skin_map WHERE source = ? LIMIT 1;", |statement| {
+                        statement.bind_text(1, source);
+                        statement.step().then(|| statement.column_text(0))
+                })
+                .flatten()
         }
 
         pub fn lookup_romanizations_for_word(&self, word: &str) -> Vec<String> {
-                let Some(statement) = self.prepare("SELECT romanization FROM lexicon_core WHERE word = ? ORDER BY rowid;") else {
-                        return Vec::new();
-                };
-                statement.bind_text(1, word);
-                let mut result = Vec::new();
-                while statement.step() {
-                        result.push(statement.column_text(0));
+                self.with_cached_stmt("SELECT romanization FROM lexicon_core WHERE word = ? ORDER BY rowid;", |statement| {
+                        statement.bind_text(1, word);
+                        let mut result = Vec::new();
+                        while statement.step() {
+                                result.push(statement.column_text(0));
+                        }
+                        result
+                })
+                .unwrap_or_default()
+        }
+
+        /// Lazily load an entire character-variant table into RAM once per
+        /// database handle, eliminating per-character SQLite queries during
+        /// candidate conversion.
+        pub fn with_variant_map<R>(&self, standard: CharacterStandard, f: impl FnOnce(&HashMap<u32, u32>) -> R) -> Option<R> {
+                let idx = variant_cache_index(standard)?;
+                let mut cache = self.variant_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if cache[idx].is_none() {
+                        let table = standard.variant_table_name();
+                        let mut map = HashMap::new();
+                        if !table.is_empty() {
+                                let sql = format!("SELECT source, target FROM {table};");
+                                if let Some(statement) = self.prepare(&sql) {
+                                        while statement.step() {
+                                                let source = statement.column_i64(0);
+                                                let target = statement.column_i64(1);
+                                                if (0..=0x10FFFF).contains(&source) && (0..=0x10FFFF).contains(&target) {
+                                                        map.insert(source as u32, target as u32);
+                                                }
+                                        }
+                                }
+                        }
+                        cache[idx] = Some(map);
                 }
-                result
+                cache[idx].as_ref().map(f)
         }
 
         pub fn query_variant_target(&self, standard: CharacterStandard, source: u32) -> Option<u32> {
-                let table = standard.variant_table_name();
-                if table.is_empty() {
-                        return None;
-                }
-                let sql = format!("SELECT target FROM {table} WHERE source = ? LIMIT 1;");
-                let statement = self.prepare(&sql)?;
-                statement.bind_i64(1, i64::from(source));
-                if statement.step() {
-                        let target = statement.column_i64(0);
-                        if (0..=0x10FFFF).contains(&target) {
-                                return Some(target as u32);
-                        }
-                }
-                None
+                self.with_variant_map(standard, |map| map.get(&source).copied()).flatten()
         }
 }
 
 impl Drop for ImeDatabase {
         fn drop(&mut self) {
+                if let Ok(mut cache) = self.stmt_cache.lock() {
+                        for (_, stmt) in cache.drain() {
+                                if !stmt.0.is_null() {
+                                        unsafe {
+                                                sqlite3_finalize(stmt.0);
+                                        }
+                                }
+                        }
+                }
                 if !self.raw.is_null() {
                         unsafe {
                                 sqlite3_close_v2(self.raw);

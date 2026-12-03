@@ -5,6 +5,7 @@ use crate::engine::*;
 use crate::types::*;
 
 const MAX_SYLLABLE_KEY_COUNT: usize = 6;
+const MAX_PINYIN_SPLIT_NODES: usize = 2048;
 
 // ---------------------------------------------------------------------
 // PinyinSegmenter
@@ -61,7 +62,7 @@ impl CoreImeEngine {
                         frontier.push(nodes.len() - 1);
                 }
 
-                while !frontier.is_empty() {
+                while !frontier.is_empty() && nodes.len() < MAX_PINYIN_SPLIT_NODES {
                         let mut next_frontier = Vec::new();
                         for node_index in frontier.drain(..) {
                                 let node_length = nodes[node_index].length;
@@ -70,6 +71,9 @@ impl CoreImeEngine {
                                         continue;
                                 }
                                 for edge in &edges[node_length] {
+                                        if nodes.len() >= MAX_PINYIN_SPLIT_NODES {
+                                                break;
+                                        }
                                         nodes.push(PinyinSplitNode {
                                                 syllable: edge.syllable.clone(),
                                                 previous_index: Some(node_index),
@@ -77,6 +81,9 @@ impl CoreImeEngine {
                                                 count: node_count + 1,
                                         });
                                         next_frontier.push(nodes.len() - 1);
+                                }
+                                if nodes.len() >= MAX_PINYIN_SPLIT_NODES {
+                                        break;
                                 }
                         }
                         frontier = next_frontier;
@@ -160,9 +167,10 @@ impl Ord for PinyinLexicon {
 }
 
 fn pinyin_distinct(items: Vec<PinyinLexicon>) -> Vec<PinyinLexicon> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
         let mut result: Vec<PinyinLexicon> = Vec::with_capacity(items.len());
         for item in items {
-                if !result.contains(&item) {
+                if seen.insert((item.text.clone(), item.pinyin.clone())) {
                         result.push(item);
                 }
         }

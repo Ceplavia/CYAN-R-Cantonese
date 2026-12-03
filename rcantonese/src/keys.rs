@@ -583,7 +583,6 @@ fn handle_composition_input_worker(
         if !candidates.is_empty() {
                 create_and_start_candidate(state, &processor, ec, context)?;
                 if let Some(presenter) = &state.candidate_presenter {
-                        presenter.clear_list();
                         presenter.set_text(candidates);
                 }
         } else if let Some(presenter) = state.candidate_presenter.take() {
@@ -1057,7 +1056,6 @@ fn handle_symbol_query(
         composition::add_composing_and_char(state, ec, context, &wide)?;
 
         if let Some(presenter) = &state.candidate_presenter {
-                presenter.clear_list();
                 presenter.set_text(items);
         }
         Ok(())

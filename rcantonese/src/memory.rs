@@ -1,6 +1,7 @@
 // InputMemory — user frequency database. Port of InputMemory.cpp.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::db::ImeDatabase;
@@ -55,16 +56,8 @@ fn regular_sorted(items: &[MemoryLexicon], is_ordered: bool) -> Vec<MemoryLexico
         result.extend(date_preferred.iter().take(5).cloned());
         result.extend(frequency_preferred.iter().cloned());
         // distinct by (word, romanization)
-        let mut seen = Vec::new();
-        result.retain(|item| {
-                let key = (item.word.clone(), item.romanization.clone());
-                if seen.contains(&key) {
-                        false
-                } else {
-                        seen.push(key);
-                        true
-                }
-        });
+        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(result.len());
+        result.retain(|item| seen.insert((item.word.clone(), item.romanization.clone())));
         result
 }
 
@@ -197,6 +190,15 @@ impl InputMemory {
         }
 
         fn prepare_schema(database: &ImeDatabase) -> bool {
+                // Fast path: schema already migrated — avoid acquiring an
+                // exclusive write lock (BEGIN IMMEDIATE) on every host process
+                // activation.
+                let current_version = database
+                        .prepare("PRAGMA user_version;")
+                        .and_then(|st| if st.step() { Some(st.column_i64(0)) } else { None });
+                if matches!(current_version, Some(v) if v >= 2608) {
+                        return true;
+                }
                 let statements = [
                         "BEGIN IMMEDIATE;",
                         "CREATE TABLE IF NOT EXISTS memory2608 (id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT NOT NULL, romanization TEXT NOT NULL, frequency INTEGER NOT NULL, latest INTEGER NOT NULL, char_count INTEGER NOT NULL, letter_count INTEGER NOT NULL, complexity INTEGER NOT NULL, anchors INTEGER NOT NULL, spell INTEGER NOT NULL, UNIQUE (word, romanization));",
@@ -284,39 +286,43 @@ impl InputMemory {
                         return false;
                 }
                 // find existing
-                if let Some(find) = database.prepare("SELECT id, frequency FROM memory2608 WHERE word = ? AND romanization = ? LIMIT 1;") {
-                        find.bind_text(1, &lexicon.text);
-                        find.bind_text(2, &lexicon.romanization);
-                        if find.step() {
-                                let id = find.column_i64(0);
-                                let frequency = find.column_i64(1);
-                                if let Some(update) = database.prepare("UPDATE memory2608 SET frequency = ?, latest = ? WHERE id = ?;") {
+                let existing = database
+                        .with_cached_stmt("SELECT id, frequency FROM memory2608 WHERE word = ? AND romanization = ? LIMIT 1;", |find| {
+                                find.bind_text(1, &lexicon.text);
+                                find.bind_text(2, &lexicon.romanization);
+                                find.step().then(|| (find.column_i64(0), find.column_i64(1)))
+                        })
+                        .flatten();
+                if let Some((id, frequency)) = existing {
+                        return database
+                                .with_cached_stmt("UPDATE memory2608 SET frequency = ?, latest = ? WHERE id = ?;", |update| {
                                         update.bind_i64(1, frequency + 1);
                                         update.bind_i64(2, current_time_milliseconds());
                                         update.bind_i64(3, id);
                                         update.step();
-                                        return true;
-                                }
-                                return false;
-                        }
+                                        true
+                                })
+                                .unwrap_or(false);
                 }
-                let Some(insert) = database.prepare(
-                        "INSERT INTO memory2608 (word, romanization, frequency, latest, char_count, letter_count, complexity, anchors, spell) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                ) else {
-                        return false;
-                };
                 let fields = derive_serial_fields(&lexicon.text, &lexicon.romanization);
-                insert.bind_text(1, &lexicon.text);
-                insert.bind_text(2, &lexicon.romanization);
-                insert.bind_i64(3, 1);
-                insert.bind_i64(4, current_time_milliseconds());
-                insert.bind_i64(5, fields.char_count);
-                insert.bind_i64(6, fields.letter_count);
-                insert.bind_i64(7, fields.complexity);
-                insert.bind_i64(8, fields.anchors);
-                insert.bind_i64(9, fields.spell);
-                insert.step();
-                true
+                database
+                        .with_cached_stmt(
+                                "INSERT INTO memory2608 (word, romanization, frequency, latest, char_count, letter_count, complexity, anchors, spell) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                                |insert| {
+                                        insert.bind_text(1, &lexicon.text);
+                                        insert.bind_text(2, &lexicon.romanization);
+                                        insert.bind_i64(3, 1);
+                                        insert.bind_i64(4, current_time_milliseconds());
+                                        insert.bind_i64(5, fields.char_count);
+                                        insert.bind_i64(6, fields.letter_count);
+                                        insert.bind_i64(7, fields.complexity);
+                                        insert.bind_i64(8, fields.anchors);
+                                        insert.bind_i64(9, fields.spell);
+                                        insert.step();
+                                        true
+                                },
+                        )
+                        .unwrap_or(false)
         }
 
         pub fn forget(&mut self, lexicon: &Lexicon) -> bool {
@@ -324,13 +330,14 @@ impl InputMemory {
                 if lexicon.is_not_cantonese() {
                         return false;
                 }
-                let Some(statement) = database.prepare("DELETE FROM memory2608 WHERE word = ? AND romanization = ?;") else {
-                        return false;
-                };
-                statement.bind_text(1, &lexicon.text);
-                statement.bind_text(2, &lexicon.romanization);
-                statement.step();
-                true
+                database
+                        .with_cached_stmt("DELETE FROM memory2608 WHERE word = ? AND romanization = ?;", |statement| {
+                                statement.bind_text(1, &lexicon.text);
+                                statement.bind_text(2, &lexicon.romanization);
+                                statement.step();
+                                true
+                        })
+                        .unwrap_or(false)
         }
 
         pub fn delete_all(&self) -> bool {
@@ -342,56 +349,60 @@ impl InputMemory {
 
         fn memory_anchors_match(&self, keys: &[VirtualInputKey], input: Option<String>, limit: i64) -> Vec<MemoryLexicon> {
                 let Some(database) = &self.database else { return Vec::new() };
-                let Some(statement) = database.prepare(
-                        "SELECT word, romanization, frequency, latest FROM memory2608 WHERE anchors = ? AND char_count = ? ORDER BY frequency DESC LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, anchors_code(keys));
-                statement.bind_i64(2, keys.len() as i64);
-                statement.bind_i64(3, limit);
                 let user_input = input.unwrap_or_else(|| text_from_keys(keys));
-                let mut rows = Vec::new();
-                while statement.step() {
-                        let romanization = statement.column_text(1);
-                        rows.push(MemoryLexicon::new(
-                                statement.column_text(0),
-                                romanization.clone(),
-                                statement.column_i64(2),
-                                statement.column_i64(3),
-                                user_input.clone(),
-                                user_input.clone(),
-                        ));
-                }
-                rows
+                database
+                        .with_cached_stmt(
+                                "SELECT word, romanization, frequency, latest FROM memory2608 WHERE anchors = ? AND char_count = ? ORDER BY frequency DESC LIMIT ?;",
+                                |statement| {
+                                        statement.bind_i64(1, anchors_code(keys));
+                                        statement.bind_i64(2, keys.len() as i64);
+                                        statement.bind_i64(3, limit);
+                                        let mut rows = Vec::new();
+                                        while statement.step() {
+                                                let romanization = statement.column_text(1);
+                                                rows.push(MemoryLexicon::new(
+                                                        statement.column_text(0),
+                                                        romanization,
+                                                        statement.column_i64(2),
+                                                        statement.column_i64(3),
+                                                        user_input.clone(),
+                                                        user_input.clone(),
+                                                ));
+                                        }
+                                        rows
+                                },
+                        )
+                        .unwrap_or_default()
         }
 
         fn memory_spell_match(&self, keys: &[VirtualInputKey], complexity: i64, input: Option<String>, mark: Option<String>, limit: i64) -> Vec<MemoryLexicon> {
                 let Some(database) = &self.database else { return Vec::new() };
-                let Some(statement) = database.prepare(
-                        "SELECT word, romanization, frequency, latest FROM memory2608 WHERE spell = ? AND letter_count = ? AND complexity = ? ORDER BY frequency DESC LIMIT ?;",
-                ) else {
-                        return Vec::new();
-                };
-                statement.bind_i64(1, combined_code(keys));
-                statement.bind_i64(2, keys.len() as i64);
-                statement.bind_i64(3, complexity);
-                statement.bind_i64(4, limit);
                 let user_input = input.unwrap_or_else(|| text_from_keys(keys));
-                let mut rows = Vec::new();
-                while statement.step() {
-                        let romanization = statement.column_text(1);
-                        let mark = mark.clone().unwrap_or_else(|| stripped_tones(&romanization));
-                        rows.push(MemoryLexicon::new(
-                                statement.column_text(0),
-                                romanization,
-                                statement.column_i64(2),
-                                statement.column_i64(3),
-                                user_input.clone(),
-                                mark,
-                        ));
-                }
-                rows
+                database
+                        .with_cached_stmt(
+                                "SELECT word, romanization, frequency, latest FROM memory2608 WHERE spell = ? AND letter_count = ? AND complexity = ? ORDER BY frequency DESC LIMIT ?;",
+                                |statement| {
+                                        statement.bind_i64(1, combined_code(keys));
+                                        statement.bind_i64(2, keys.len() as i64);
+                                        statement.bind_i64(3, complexity);
+                                        statement.bind_i64(4, limit);
+                                        let mut rows = Vec::new();
+                                        while statement.step() {
+                                                let romanization = statement.column_text(1);
+                                                let mark = mark.clone().unwrap_or_else(|| stripped_tones(&romanization));
+                                                rows.push(MemoryLexicon::new(
+                                                        statement.column_text(0),
+                                                        romanization,
+                                                        statement.column_i64(2),
+                                                        statement.column_i64(3),
+                                                        user_input.clone(),
+                                                        mark,
+                                                ));
+                                        }
+                                        rows
+                                },
+                        )
+                        .unwrap_or_default()
         }
 
         fn memory_perform(&self, scheme: &[Syllable], limit: i64) -> Vec<MemoryLexicon> {

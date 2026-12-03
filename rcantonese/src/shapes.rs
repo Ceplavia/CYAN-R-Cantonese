@@ -55,9 +55,10 @@ fn shape_lexicons_from_rows(rows: Vec<ShapeRow>, input: &str, mark: &str, comple
 }
 
 fn shape_distinct(items: Vec<ShapeLexicon>) -> Vec<ShapeLexicon> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
         let mut result: Vec<ShapeLexicon> = Vec::with_capacity(items.len());
         for item in items {
-                if !result.contains(&item) {
+                if seen.insert(item.text.clone()) {
                         result.push(item);
                 }
         }

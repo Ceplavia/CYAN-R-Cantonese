@@ -566,7 +566,7 @@ pub fn scheme_syllable_text(scheme: &[Syllable]) -> String {
 // Lexicon / Candidate
 // ---------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LexiconType {
         Cantonese,
         Text,
@@ -673,6 +673,18 @@ impl PartialEq for Lexicon {
         }
 }
 impl Eq for Lexicon {}
+
+impl std::hash::Hash for Lexicon {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.lexicon_type.hash(state);
+                self.text.hash(state);
+                self.romanization.hash(state);
+                self.input.hash(state);
+                self.mark.hash(state);
+                self.number.hash(state);
+                self.attached.hash(state);
+        }
+}
 
 /// inputCount descending, then number ascending (matches C++ operator<).
 impl PartialOrd for Lexicon {

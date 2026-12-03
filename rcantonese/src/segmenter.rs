@@ -7,6 +7,9 @@ use crate::db::ImeDatabase;
 use crate::types::*;
 
 const MAX_SYLLABLE_KEY_COUNT: usize = 6;
+/// Bound BFS expansion on pathological long ambiguous strings (normal
+/// phrases of 1-9 syllables stay well below ~100 nodes).
+const MAX_SPLIT_NODES: usize = 2048;
 
 struct SplitEdge {
         syllable: Syllable,
@@ -144,7 +147,7 @@ impl Segmenter {
                         frontier.push(nodes.len() - 1);
                 }
 
-                while !frontier.is_empty() {
+                while !frontier.is_empty() && nodes.len() < MAX_SPLIT_NODES {
                         let mut next_frontier = Vec::new();
                         for node_index in frontier.drain(..) {
                                 let node_length = nodes[node_index].length;
@@ -153,6 +156,9 @@ impl Segmenter {
                                         continue;
                                 }
                                 for edge in &edges[node_length] {
+                                        if nodes.len() >= MAX_SPLIT_NODES {
+                                                break;
+                                        }
                                         nodes.push(SplitNode {
                                                 syllable: edge.syllable.clone(),
                                                 previous_index: Some(node_index),
@@ -160,6 +166,9 @@ impl Segmenter {
                                                 count: node_count + 1,
                                         });
                                         next_frontier.push(nodes.len() - 1);
+                                }
+                                if nodes.len() >= MAX_SPLIT_NODES {
+                                        break;
                                 }
                         }
                         frontier = next_frontier;
