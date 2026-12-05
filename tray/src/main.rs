@@ -22,6 +22,7 @@ const WM_TRAY_PING: u32 = WM_APP + 48; // liveness probe — returns TRAY_MAGIC
 const TRAY_MAGIC: isize = 0x5243; // 'RC'
 
 const TRAY_WND_CLASS: PCWSTR = w!("RCantoneseTrayIconWnd");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\RCantonese.Tray.SingleInstance");
 /// Previous Hong Kong installs wrote this under zh-Hant-HK. The profile
 /// langid is 0x0c04 now, so the 0404 entry is a second row and gets removed.
 const STALE_HK_TIP: &str = "0404:{D2291A80-84D8-4641-9AB2-BDD1472C846B}{83955C0E-2C09-47A5-BCF3-F2B98E11EE8B}";
@@ -953,6 +954,52 @@ fn remember_user_dir() {
         }
 }
 
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                        unsafe {
+                                let _ = CloseHandle(self.0);
+                        }
+                }
+        }
+}
+
+/// Session-wide OS mutex so two tray instances can never coexist — even across
+/// Medium vs High integrity levels or simultaneous startup races where
+/// EnumWindows + OpenProcess cannot see an elevated sibling.
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        unsafe {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                let sddl = w!("D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)");
+                let made = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, &mut sd, None).is_ok()
+                        && !sd.0.is_null();
+                let sa = SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: sd.0,
+                        bInheritHandle: BOOL(0),
+                };
+                let result = CreateMutexW(made.then_some(&sa as *const SECURITY_ATTRIBUTES), false, SINGLE_INSTANCE_MUTEX);
+                let err = GetLastError();
+                if made {
+                        let _ = LocalFree(Some(HLOCAL(sd.0)));
+                }
+                match result {
+                        Ok(handle) if !handle.is_invalid() => {
+                                if err == ERROR_ALREADY_EXISTS {
+                                        let _ = CloseHandle(handle);
+                                        return None;
+                                }
+                                Some(SingleInstanceGuard(handle))
+                        }
+                        _ => None,
+                }
+        }
+}
+
 fn main() {
         // Headless cleanup modes invoked by the installer post-install —
         // run before the single-instance check so they work while a tray is
@@ -966,14 +1013,20 @@ fn main() {
                 cleanup_residue(true);
                 return;
         }
+        let Some(_instance_guard) = acquire_single_instance() else {
+                log("tray.exe: another instance holds single-instance mutex — exiting");
+                return;
+        };
         remember_user_dir();
         unsafe {
-                // Single instance among tray.exe-owned windows; stale
-                // in-process workers get told to quit instead of blocking us.
+                // Clean up stale in-process workers from older DLL builds;
+                // ignore windows whose process name cannot be queried (e.g.
+                // higher integrity level) rather than misclassifying them.
                 for w in class_windows() {
                         let mut pid = 0u32;
                         GetWindowThreadProcessId(w, Some(&mut pid));
-                        if process_name(pid).eq_ignore_ascii_case("r-cantonese-tray.exe") {
+                        let name = process_name(pid);
+                        if name.is_empty() || name.eq_ignore_ascii_case("r-cantonese-tray.exe") {
                                 return; // another tray.exe already owns it
                         }
                         let _ = PostMessageW(Some(w), WM_TRAY_QUIT, WPARAM(0), LPARAM(0));
@@ -1012,7 +1065,8 @@ fn main() {
                         }
                         let mut pid = 0u32;
                         GetWindowThreadProcessId(w, Some(&mut pid));
-                        if process_name(pid).eq_ignore_ascii_case("r-cantonese-tray.exe") {
+                        let name = process_name(pid);
+                        if name.is_empty() || name.eq_ignore_ascii_case("r-cantonese-tray.exe") {
                                 log("another tray.exe owns the window — exiting");
                                 return;
                         }

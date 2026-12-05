@@ -1,2 +1,7 @@
+LANGUAGE 0x09, 0x01
+
+// App icon — same jyutping.ico as the IME and config-center (ID 1 = default exe icon).
+1 ICON "..\\rcantonese\\resources\\jyutping.ico"
+
 // App manifest — declares supportedOS for the user-session helper.
 1 RT_MANIFEST "tray.manifest"

@@ -27,6 +27,7 @@ const WM_DEFERRED_UI: u32 = WM_APP + 54; // host windows: deferred candidate UI-
 const WM_OPTIONS_MENU: u32 = WM_APP + 55; // host windows: Ctrl+` seen by the thread hook
 const TRAY_WND_CLASS: PCWSTR = w!("RCantoneseTrayIconWnd");
 const HOST_WND_CLASS: PCWSTR = w!("RCantoneseTrayHostWnd");
+const TRAY_MUTEX_NAME: PCWSTR = w!("Local\\RCantonese.Tray.SingleInstance");
 
 static TRAY: Mutex<TrayState> = Mutex::new(TrayState::new());
 
@@ -339,8 +340,16 @@ fn find_tray_window() -> Option<HWND> {
                 unsafe {
                         GetWindowThreadProcessId(w, Some(&mut pid));
                 }
-                if process_name(pid).eq_ignore_ascii_case("r-cantonese-tray.exe") {
+                let name = process_name(pid);
+                if name.eq_ignore_ascii_case("r-cantonese-tray.exe") {
                         found = Some(w);
+                } else if name.starts_with("pid:") {
+                        // OpenProcess failed (usually an elevated tray.exe seen
+                        // from a Medium-IL host): treat as an active tray so we
+                        // don't spam WM_TRAY_QUIT or spawn a duplicate.
+                        if found.is_none() {
+                                found = Some(w);
+                        }
                 } else {
                         stale.push(w);
                 }
@@ -369,10 +378,33 @@ fn find_tray_window() -> Option<HWND> {
         found
 }
 
+/// True when an `r-cantonese-tray.exe` instance already owns the session-local
+/// single-instance mutex (including while it is still starting up, or when it
+/// runs at a higher integrity level where OpenMutex returns ACCESS_DENIED).
+fn tray_mutex_exists() -> bool {
+        use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+        const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+        unsafe {
+                match OpenMutexW(SYNCHRONIZE, false, TRAY_MUTEX_NAME) {
+                        Ok(h) => {
+                                let _ = CloseHandle(h);
+                                true
+                        }
+                        Err(_) => GetLastError() == ERROR_ACCESS_DENIED,
+                }
+        }
+}
+
 /// Start the user-session helper if it is not already running. Never block
 /// the host app's UI thread waiting for it.
 fn show_tray_icon() {
-        if find_tray_window().is_some() {
+        // Never spawn the user-session helper from an elevated host: doing so
+        // inherits a High-IL admin token, which then runs ensure_input_tip in
+        // the elevated context and cannot be inspected by Medium-IL hosts.
+        if crate::register::is_process_elevated() {
+                return;
+        }
+        if find_tray_window().is_some() || tray_mutex_exists() {
                 return;
         }
         // One spawn attempt per process — packaged hosts (appcontainer) can

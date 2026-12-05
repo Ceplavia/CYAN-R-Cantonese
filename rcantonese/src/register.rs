@@ -405,7 +405,7 @@ fn delete_profile_lang(langid: u16) {
 }
 
 /// Whether the current process runs with an elevated token.
-fn is_process_elevated() -> bool {
+pub(crate) fn is_process_elevated() -> bool {
         use windows::Win32::Security::*;
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         unsafe {
@@ -647,20 +647,26 @@ pub fn register_tray_autostart() {
                 {
                         return;
                 }
-                if let Some(dll) = module_file_name() {
-                        let dll_dir = String::from_utf16_lossy(&dll[..dll.len() - 1]);
-                        if let Some(dir) = dll_dir.rsplit_once('\\').map(|(d, _)| d.to_string()) {
-                                let exe = format!("\"{}\\r-cantonese-tray.exe\"", dir);
-                                let val = wide_string(&exe);
-                                let name = wide_string("RCantoneseTray");
-                                let _ = RegSetValueExW(
-                                        key,
-                                        PCWSTR(name.as_ptr()),
-                                        Some(0),
-                                        REG_SZ,
-                                        Some(std::slice::from_raw_parts(val.as_ptr() as *const u8, val.len() * 2)),
-                                );
-                        }
+                // Resolve the real tray.exe path: the DLL now lives in System32
+                // / SysWOW64 while r-cantonese-tray.exe ships in Program Files.
+                let exe = globals::installed_file_path("r-cantonese-tray.exe")
+                        .map(|p| format!("\"{}\"", p.display()))
+                        .or_else(|| {
+                                module_file_name().and_then(|dll| {
+                                        let dll_dir = String::from_utf16_lossy(&dll[..dll.len() - 1]);
+                                        dll_dir.rsplit_once('\\').map(|(d, _)| format!("\"{}\\r-cantonese-tray.exe\"", d))
+                                })
+                        });
+                if let Some(exe) = exe {
+                        let val = wide_string(&exe);
+                        let name = wide_string("RCantoneseTray");
+                        let _ = RegSetValueExW(
+                                key,
+                                PCWSTR(name.as_ptr()),
+                                Some(0),
+                                REG_SZ,
+                                Some(std::slice::from_raw_parts(val.as_ptr() as *const u8, val.len() * 2)),
+                        );
                 }
                 let _ = RegCloseKey(key);
         }
