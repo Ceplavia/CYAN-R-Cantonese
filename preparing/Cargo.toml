@@ -2,3 +2,4 @@
 name = "preparing"
 version = "0.9.4"
 edition = "2024"
+license-file.workspace = true

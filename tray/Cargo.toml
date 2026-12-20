@@ -2,6 +2,7 @@
 name = "r-cantonese-tray"
 version = "0.10.0"
 edition = "2021"
+license-file.workspace = true
 
 [dependencies]
 windows-core = "0.62"

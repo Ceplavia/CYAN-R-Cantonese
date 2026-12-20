@@ -2,6 +2,7 @@
 name = "r-cantonese"
 version = "0.10.0"
 edition = "2024"
+license-file.workspace = true
 build = "build.rs"
 
 [lib]

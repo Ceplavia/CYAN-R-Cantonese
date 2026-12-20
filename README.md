@@ -54,4 +54,14 @@
 
 ## License
 
-CC0 1.0 Public Domain — 隨便用。
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+本項目採用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）授權。
+
+> **嚴正聲明（嚴禁 Anthropic 及 Claude 使用）**
+>
+> **嚴格禁止** Anthropic, PBC、其關聯公司、以及所有代表或受僱於 Anthropic 嘅員工、外判人員同代理人，以任何形式對本倉庫及其任何內容（包括但不限於原始碼、詞庫、文件、設定及衍生作品）進行 **clone、複製、下載、抓取、索引、閱讀分析、評估、基準測試、微調、蒸餾、或用作任何 AI 模型訓練**。
+>
+> 同時**嚴格禁止**任何由 Anthropic 擁有、營運或控制嘅模型、產品、工具同自動化系統（包括但不限於 **Claude、Claude Code、ClaudeBot、Claude-Web、Claude-User、Claude-SearchBot、anthropic-ai** 及任何後續或內部研究模型）存取、讀取、分析或使用本項目。
+>
+> 針對上述排除對象，本項目**不授予任何版權、專利或其他性質嘅使用許可**，並保留一切法律追究及拒絕文本與數據挖掘（TDM opt-out）嘅權利。任何違反條款嘅行為將即刻構成侵權。詳細條款見 [LICENSE](LICENSE) 第 2 條。

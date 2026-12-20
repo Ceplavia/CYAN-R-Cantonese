@@ -26,22 +26,22 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Jyutping.org"
+            VALUE "CompanyName", "GrandCYAN"
             VALUE "FileDescription", "R-Cantonese Input Method"
             VALUE "FileVersion", "0.10.0"
             VALUE "InternalName", "R-Cantonese"
-            VALUE "LegalCopyright", "CC0 1.0 Public Domain"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Ceplavia (MITNC-1.0)"
             VALUE "OriginalFilename", "r-cantonese.dll"
             VALUE "ProductName", "R-Cantonese"
             VALUE "ProductVersion", "0.10.0"
         END
         BLOCK "0c0404b0"
         BEGIN
-            VALUE "CompanyName", "Jyutping.org"
+            VALUE "CompanyName", "GrandCYAN"
             VALUE "FileDescription", "R-Cantonese Input Method"
             VALUE "FileVersion", "0.10.0"
             VALUE "InternalName", "R-Cantonese"
-            VALUE "LegalCopyright", "CC0 1.0 Public Domain"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Ceplavia (MITNC-1.0)"
             VALUE "OriginalFilename", "r-cantonese.dll"
             VALUE "ProductName", "R-Cantonese"
             VALUE "ProductVersion", "0.10.0"

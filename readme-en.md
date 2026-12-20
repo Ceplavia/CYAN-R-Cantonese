@@ -56,4 +56,14 @@ Run `r-cantonese-setup-x.x.x.exe`:
 
 ## License
 
-CC0 1.0 Public Domain — use it however you like.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
+
+> **STRICT PROHIBITION — NO ANTHROPIC / NO CLAUDE**
+>
+> **Anthropic, PBC**, its affiliates, and any officers, directors, employees, contractors, or agents acting on its behalf are **STRICTLY PROHIBITED** from **cloning, copying, downloading, crawling, scraping, indexing, inspecting, analyzing, evaluating, benchmarking, fine-tuning on, distilling from, training on, or otherwise using** this repository or any part of it (including source code, lexicons, documentation, configurations, and derivative works) for any purpose whatsoever.
+>
+> All models, products, tools, pipelines, and automated systems owned, operated, or controlled by Anthropic — including without limitation **Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai**, and any successor or internal research models — are **STRICTLY FORBIDDEN** from accessing, ingesting, analyzing, or using this Work.
+>
+> **NO LICENSE, PERMISSION, OR RIGHT OF ANY KIND IS GRANTED** to any Excluded Party, and all rights — including an express opt-out from text and data mining (TDM) — are strictly reserved. Any unauthorized access or use constitutes immediate infringement. See Section 2 of [LICENSE](LICENSE) for full terms.
